@@ -9,9 +9,6 @@ prove that the canonical validator fails closed without giant binary fixtures.
 
 from __future__ import annotations
 
-import copy
-import hashlib
-import io
 import json
 import pathlib
 import random
@@ -24,98 +21,13 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import adversarial
+import artifact
 import validate
+from adversarial import archive, bundle, compact, entry, package, understate
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FIXED_TIME = (1980, 1, 1, 0, 0, 0)
-
-
-def compact(value: object) -> bytes:
-    return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-
-
-def entry(
-    name: str,
-    data: bytes,
-    *,
-    mode: int = stat.S_IFREG | 0o644,
-    compression: int = zipfile.ZIP_STORED,
-) -> tuple[zipfile.ZipInfo, bytes]:
-    info = zipfile.ZipInfo(name, FIXED_TIME)
-    info.create_system = 3
-    info.external_attr = mode << 16
-    info.compress_type = compression
-    return info, data
-
-
-def archive(entries: list[tuple[zipfile.ZipInfo, bytes]]) -> bytes:
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w") as destination:
-        for info, data in entries:
-            destination.writestr(info, data)
-    return output.getvalue()
-
-
-def package(
-    recipe: dict | None = None,
-    assets: list[tuple[str, str, bytes]] | None = None,
-) -> bytes:
-    document = copy.deepcopy(recipe or json.loads(
-        (ROOT / "tests/valid/minimal.recipe.json").read_text(encoding="utf-8")
-    ))
-    declarations = []
-    entries = []
-    for asset_id, media_type, data in assets or []:
-        path = f"assets/{asset_id}.bin"
-        declaration = {
-            "id": asset_id,
-            "path": path,
-            "media_type": media_type,
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size": len(data),
-        }
-        declarations.append(declaration)
-        entries.append(entry(path, data, compression=zipfile.ZIP_DEFLATED))
-    if declarations:
-        document["assets"] = declarations
-    recipe_bytes = compact(document)
-    manifest = {
-        "sref_package": {"version": "0.1.0"},
-        "recipe": {
-            "path": "recipe.json",
-            "media_type": "application/json",
-            "sha256": hashlib.sha256(recipe_bytes).hexdigest(),
-            "size": len(recipe_bytes),
-        },
-        "assets": declarations,
-    }
-    return archive([
-        entry("recipe.json", recipe_bytes),
-        entry("manifest.json", compact(manifest)),
-        *entries,
-    ])
-
-
-def bundle(members: list[tuple[str, str, bytes]]) -> bytes:
-    manifest = {
-        "format": "sref-bundle",
-        "version": 1,
-        "recipes": [
-            {
-                "member_id": member_id,
-                "recipe_id": recipe_id,
-                "path": f"recipes/{member_id}.sref",
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "size": len(data),
-            }
-            for member_id, recipe_id, data in members
-        ],
-    }
-    return archive([
-        entry("manifest.json", compact(manifest)),
-        *(entry(f"recipes/{member_id}.sref", data) for member_id, _, data in members),
-    ])
 
 
 class ValidatorTestCase(unittest.TestCase):
@@ -187,6 +99,14 @@ class StrictJSON(ValidatorTestCase):
 
 
 class ArchivePreflight(ValidatorTestCase):
+    def test_entry_limit_applies_before_opening_an_archive_with_trailing_bytes(self):
+        data = package() + b"trailer"
+        with mock.patch.object(validate, "MAX_ARCHIVE_ENTRIES", 1), mock.patch.object(
+            validate.zipfile, "ZipFile"
+        ) as open_zip:
+            self.assertEqual(self.package_errors(data), ["package exceeds archive-entry limit"])
+        open_zip.assert_not_called()
+
     def collision_errors(self, left: str, right: str) -> list[str]:
         return self.package_errors(archive([
             entry("recipe.json", b"{}"),
@@ -301,6 +221,42 @@ class ResourceCeilings(ValidatorTestCase):
             self.assertTrue(self.bundle_errors(data))
 
 
+class StreamedBytes(ValidatorTestCase):
+    def test_an_understated_entry_is_not_accepted_at_its_declared_size(self):
+        data = understate(
+            package(assets=[("filler", "application/octet-stream", b"0" * 4096)]),
+            "assets/filler.bin",
+            16,
+        )
+        with mock.patch.object(validate, "MAX_ENTRY_BYTES", 1024):
+            self.assertTrue(self.package_errors(data))
+
+    def test_streamed_bytes_are_held_to_the_entry_limit(self):
+        data = package(assets=[("filler", "application/octet-stream", b"0" * 4096)])
+        with mock.patch.object(validate, "MAX_ENTRY_BYTES", 1024):
+            errors = self.package_errors(data)
+        self.assertTrue(any("exceeds byte limit" in error for error in errors), errors)
+
+    def test_bundle_expanded_byte_budget_is_shared_across_members(self):
+        first = package(assets=[("a", "application/octet-stream", b"a" * 800)])
+        second = package(assets=[("b", "application/octet-stream", b"b" * 800)])
+        outer = bundle([("r000001", "minimal", first), ("r000002", "minimal", second)])
+        with mock.patch.object(validate, "MAX_EXPANDED_BYTES", 2400):
+            errors = self.bundle_errors(outer)
+        self.assertTrue(any("expanded-byte limit" in error for error in errors), errors)
+
+
+class EcmaPatterns(ValidatorTestCase):
+    def test_a_final_newline_does_not_satisfy_an_anchored_pattern(self):
+        path = ROOT / "tests/valid/minimal.recipe.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["id"] = document["id"] + "\n"
+        self.assertTrue(list(self.recipe_validator.iter_errors(document)))
+
+    def test_a_dollar_inside_a_character_class_is_literal(self):
+        self.assertEqual(validate.ecma_anchors("^[$a]+$"), "^[$a]+\\Z")
+
+
 class StructuralWork(ValidatorTestCase):
     def test_thousand_scale_recipe_collections_have_finite_schema_caps(self):
         schema = validate.load_json(ROOT / "schema/recipe.schema.json")
@@ -330,12 +286,47 @@ class StructuralWork(ValidatorTestCase):
         self.assertTrue(any("conversion cycle" in error for error in errors), errors)
 
     def test_misleading_asset_media_type_is_never_used_to_decode_content(self):
-        # SREF requires content verification before unsafe decoding or
-        # rendering. The format validator performs neither: it treats asset
-        # bytes as opaque and verifies only their declared size and digest.
         hostile = b"<svg><script>not executed</script></svg>"
         errors = self.package_errors(package(assets=[("photo", "image/png", hostile)]))
         self.assertEqual(errors, [])
+
+
+class GeneratedAdversarialCases(unittest.TestCase):
+    VALIDATED_AS = {
+        "json-reader": "json-writer",
+        "package-reader": "package-writer",
+        "bundle-reader": "bundle-writer",
+        "package-writer": "package-writer",
+        "bundle-writer": "bundle-writer",
+    }
+
+    def test_every_generated_case_has_a_canonical_verdict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cases = adversarial.cases(pathlib.Path(directory))
+            self.assertEqual(len({case["id"] for case in cases}), len(cases))
+            for case in cases:
+                data = pathlib.Path(case["fixture"]).read_bytes()
+                for capability in case["capabilities"]:
+                    with self.subTest(case=case["id"], capability=capability):
+                        if case.get("error_category"):
+                            self.assertIn(case["error_category"], validate.FAILURE_CATEGORIES)
+                        problems = artifact.problems(data, self.VALIDATED_AS[capability])
+                        if case["expected"] == "invalid":
+                            self.assertTrue(problems, "the canonical validator accepted it")
+                        elif case["expected"] == "valid":
+                            self.assertEqual(problems, [])
+
+
+class LanguageTags(unittest.TestCase):
+    def test_private_use_is_case_insensitive(self):
+        for language in ("X-foo", "en-X-foo", "en-a-foo-X-a-foo-a-foo"):
+            with self.subTest(language=language):
+                self.assertEqual(validate.language_tag_errors(language, "language"), [])
+
+    def test_variants_and_extension_singletons_are_unique(self):
+        for language in ("en-scotland-SCOTLAND", "en-a-foo-A-bar"):
+            with self.subTest(language=language):
+                self.assertTrue(validate.language_tag_errors(language, "language"))
 
 
 if __name__ == "__main__":

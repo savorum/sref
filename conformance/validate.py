@@ -14,12 +14,13 @@ import stat
 import sys
 import unicodedata
 import zipfile
+import zlib
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 try:
-    from jsonschema import Draft202012Validator, FormatChecker
+    from jsonschema import Draft202012Validator, FormatChecker, ValidationError, validators
     from referencing import Registry, Resource
 except ImportError as exc:
     raise SystemExit(
@@ -53,9 +54,9 @@ BCP47_RE = re.compile(
     r"(?:-(?:[A-Za-z]{2}|[0-9]{3}))?"
     r"(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*"
     r"(?:-[0-9A-WY-Za-wy-z](?:-[A-Za-z0-9]{2,8})+)*"
-    r"(?:-x(?:-[A-Za-z0-9]{1,8})+)?"
-    r"|x(?:-[A-Za-z0-9]{1,8})+"
-    r")$"
+    r"(?:-[Xx](?:-[A-Za-z0-9]{1,8})+)?"
+    r"|[Xx](?:-[A-Za-z0-9]{1,8})+"
+    r")\Z"
 )
 BCP47_GRANDFATHERED = {
     tag.casefold()
@@ -88,6 +89,7 @@ BCP47_GRANDFATHERED = {
         "zh-xiang",
     )
 }
+BCP47_VARIANT_RE = re.compile(r"(?:[a-z0-9]{5,8}|[0-9][a-z0-9]{3})\Z")
 
 #: The normative failure categories of specification section 22.1.
 FAILURE_CATEGORIES = (
@@ -507,10 +509,48 @@ def load_json_bytes(data: bytes) -> Any:
     )
 
 
+def ecma_anchors(pattern: str) -> str:
+    """Rewrites `$` outside character classes as an end-of-input anchor.
+
+    ECMA-262 `$` matches only at the end of input. Python's also matches before
+    a final newline.
+    """
+    translated: list[str] = []
+    in_class = False
+    index = 0
+    while index < len(pattern):
+        character = pattern[index]
+        if character == "\\":
+            translated.append(pattern[index : index + 2])
+            index += 2
+            continue
+        if character == "[":
+            in_class = True
+        elif character == "]":
+            in_class = False
+        translated.append("\\Z" if character == "$" and not in_class else character)
+        index += 1
+    return "".join(translated)
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(ecma_anchors(pattern))
+
+
+def _ecma_pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
+    if validator.is_type(instance, "string") and not _compiled_pattern(pattern).search(instance):
+        yield ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+#: Draft 2020-12 with `pattern` evaluated under ECMA-262 anchoring.
+StrictValidator = validators.extend(Draft202012Validator, {"pattern": _ecma_pattern})
+
+
 def validator(schema_name: str, registry: Registry | None = None) -> Draft202012Validator:
     schema = load_json(ROOT / "schema" / schema_name)
     Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(
+    return StrictValidator(
         schema,
         registry=registry or Registry(),
         format_checker=FormatChecker(),
@@ -551,7 +591,7 @@ def version_scoped_validator() -> Draft202012Validator:
     declared version: its defined members, plus `x-` extensions.
     """
     schema = load_json(ROOT / "schema" / "recipe.schema.json")
-    return Draft202012Validator(_closed(schema))
+    return StrictValidator(_closed(schema))
 
 
 def _closed(node: Any) -> Any:
@@ -798,9 +838,34 @@ def normalized_path_duplicates(values: list[str]) -> set[str]:
 
 
 def language_tag_errors(value: str, location: str) -> list[str]:
-    if value.casefold() not in BCP47_GRANDFATHERED and not BCP47_RE.fullmatch(value):
+    if not well_formed_bcp47(value):
         return [f"{location}: invalid BCP 47 language tag {value!r}"]
     return []
+
+
+def well_formed_bcp47(value: str) -> bool:
+    tag = value.lower()
+    if tag in BCP47_GRANDFATHERED:
+        return True
+    if not BCP47_RE.fullmatch(value):
+        return False
+    language, *subtags = tag.split("-")
+    if language == "x":
+        return True
+    singletons: set[str] = set()
+    variants: set[str] = set()
+    for subtag in subtags:
+        if subtag == "x":
+            break
+        if len(subtag) == 1:
+            if subtag in singletons:
+                return False
+            singletons.add(subtag)
+        elif not singletons and BCP47_VARIANT_RE.fullmatch(subtag):
+            if subtag in variants:
+                return False
+            variants.add(subtag)
+    return True
 
 
 def control_character_errors(value: Any, location: str = "document") -> list[str]:
@@ -1687,18 +1752,113 @@ def validate_package(
     )
 
 
+class ArchiveLimitError(Exception):
+    """An archive entry exceeds a limit during reading."""
+
+
+#: What zipfile raises for a corrupt archive. Seeks and inflation run on
+#: offsets and streams taken from untrusted headers.
+ARCHIVE_ERRORS = (EOFError, OSError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error)
+
+
+def _preflight_zip_entries(
+    stream: io.BufferedIOBase | io.RawIOBase,
+    size: int,
+    maximum_entries: int,
+    limit_error: str,
+) -> str | None:
+    end_size = 22
+    if size < end_size:
+        return None
+    window_start = max(0, size - (end_size + 0x10000))
+    stream.seek(window_start)
+    tail = stream.read(size - window_start)
+    # Match zipfile's record selection, including archives with trailing bytes.
+    end = len(tail) - end_size
+    if tail[end : end + 4] != b"PK\x05\x06" or tail[-2:] != b"\x00\x00":
+        end = tail.rfind(b"PK\x05\x06")
+    if end < 0 or end + end_size > len(tail):
+        return None
+    entries = int.from_bytes(tail[end + 10 : end + 12], "little")
+    locator_pos = window_start + end - 20
+    if locator_pos >= 56:
+        stream.seek(locator_pos)
+        locator = stream.read(20)
+        if locator.startswith(b"PK\x06\x07"):
+            zip64_counts = []
+            zip64_offset = int.from_bytes(locator[8:16], "little")
+            # zipfile versions can use either the locator offset or the adjacent record.
+            for offset in {zip64_offset, locator_pos - 56}:
+                if offset + 56 <= locator_pos:
+                    stream.seek(offset)
+                    record = stream.read(56)
+                    if record.startswith(b"PK\x06\x06"):
+                        zip64_counts.append(int.from_bytes(record[32:40], "little"))
+            if zip64_counts:
+                entries = max(zip64_counts)
+    if entries > maximum_entries:
+        return limit_error
+    return None
+
+
+def read_member(
+    archive: zipfile.ZipFile,
+    name: str,
+    spent: list[int],
+    *,
+    container: str,
+    entry: str,
+    archive_size: int,
+    limit: int | None = None,
+    limit_error: str | None = None,
+) -> bytes:
+    """Reads one entry, holding the bytes actually expanded to the limits.
+
+    `spent` is the archive's running expanded-byte total. Header sizes are
+    written by whoever built the archive, so the checks apply to the stream.
+    """
+    limit = MAX_ENTRY_BYTES if limit is None else limit
+    info = archive.getinfo(name)
+    if info.compress_size > archive_size:
+        raise ArchiveLimitError(f"invalid ZIP {container}: entry {name} compressed size exceeds archive")
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(info) as stream:
+        while chunk := stream.read(64 << 10):
+            total += len(chunk)
+            spent[0] += len(chunk)
+            if total > limit:
+                raise ArchiveLimitError(limit_error or f"{entry} {name} exceeds byte limit")
+            if total > info.compress_size * MAX_COMPRESSION_RATIO:
+                raise ArchiveLimitError(f"{entry} {name} exceeds compression-ratio limit")
+            if spent[0] > MAX_EXPANDED_BYTES:
+                raise ArchiveLimitError(f"{container} exceeds expanded-byte limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def validate_package_bytes(
     data: bytes,
     recipe_validator: Draft202012Validator,
     manifest_validator: Draft202012Validator,
     units: dict[str, dict[str, Any]],
+    *,
+    spent: list[int] | None = None,
+    expected_recipe_id: str | None = None,
 ) -> list[str]:
     """Validate untrusted package bytes without leaking archive exceptions."""
     try:
         return _validate_package_bytes(
-            data, recipe_validator, manifest_validator, units
+            data,
+            recipe_validator,
+            manifest_validator,
+            units,
+            spent=spent,
+            expected_recipe_id=expected_recipe_id,
         )
-    except (EOFError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
+    except ArchiveLimitError as exc:
+        return [str(exc)]
+    except ARCHIVE_ERRORS as exc:
         return [f"invalid ZIP package: {exc}"]
 
 
@@ -1707,11 +1867,21 @@ def _validate_package_bytes(
     recipe_validator: Draft202012Validator,
     manifest_validator: Draft202012Validator,
     units: dict[str, dict[str, Any]],
+    *,
+    spent: list[int] | None = None,
+    expected_recipe_id: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
-    if len(data) > MAX_PACKAGE_BYTES:
+    package_size = len(data)
+    if package_size > MAX_PACKAGE_BYTES:
         return ["package exceeds compressed-byte limit"]
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    buffer = io.BytesIO(data)
+    if preflight_error := _preflight_zip_entries(
+        buffer, package_size, MAX_ARCHIVE_ENTRIES, "package exceeds archive-entry limit"
+    ):
+        return [preflight_error]
+    buffer.seek(0)
+    with zipfile.ZipFile(buffer) as archive:
         infos = archive.infolist()
         names = [info.filename for info in infos if not info.is_dir()]
 
@@ -1754,12 +1924,25 @@ def _validate_package_bytes(
         if errors:
             return errors
 
-        recipe_bytes = archive.read("recipe.json")
-        manifest_bytes = archive.read("manifest.json")
-        if len(recipe_bytes) > MAX_JSON_BYTES:
-            return ["recipe.json exceeds JSON byte limit"]
-        if len(manifest_bytes) > MAX_JSON_BYTES:
-            return ["manifest.json exceeds JSON byte limit"]
+        if spent is None:
+            spent = [0]
+
+        def read(name: str, limit: int | None = None, limit_error: str | None = None) -> bytes:
+            return read_member(
+                archive,
+                name,
+                spent,
+                container="package",
+                entry="archive entry",
+                archive_size=package_size,
+                limit=limit,
+                limit_error=limit_error,
+            )
+
+        recipe_bytes = read("recipe.json", MAX_JSON_BYTES, "recipe.json exceeds JSON byte limit")
+        manifest_bytes = read(
+            "manifest.json", MAX_JSON_BYTES, "manifest.json exceeds JSON byte limit"
+        )
         try:
             recipe = load_json_bytes(recipe_bytes)
             manifest = load_json_bytes(manifest_bytes)
@@ -1779,6 +1962,12 @@ def _validate_package_bytes(
             return errors
 
         errors.extend(recipe_semantic_errors(recipe, units))
+        if expected_recipe_id is not None and not errors:
+            actual_recipe_id = recipe.get("id")
+            if actual_recipe_id != expected_recipe_id:
+                errors.append(
+                    f"declares recipe {expected_recipe_id} but carries {actual_recipe_id}"
+                )
 
         recipe_entry = manifest["recipe"]
         if recipe_entry["size"] != len(recipe_bytes):
@@ -1810,7 +1999,7 @@ def _validate_package_bytes(
             if asset_path not in names:
                 errors.append(f"missing asset entry {asset_path}")
                 continue
-            data = archive.read(asset_path)
+            data = read(asset_path)
             if len(data) != recipe_asset["size"]:
                 errors.append(f"asset {asset_id}: size mismatch")
             if hashlib.sha256(data).hexdigest() != recipe_asset["sha256"]:
@@ -1854,7 +2043,9 @@ def validate_bundle(
         return _validate_bundle(
             path, recipe_validator, manifest_validator, bundle_validator, units
         )
-    except (EOFError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
+    except ArchiveLimitError as exc:
+        return [str(exc)]
+    except ARCHIVE_ERRORS as exc:
         return [f"invalid ZIP bundle: {exc}"]
 
 
@@ -1869,8 +2060,14 @@ def _validate_bundle(
     right. A member whose digest matches is not thereby a valid package, so the
     two checks are both performed and are reported separately."""
     errors: list[str] = []
-    if path.stat().st_size > MAX_BUNDLE_BYTES:
+    bundle_size = path.stat().st_size
+    if bundle_size > MAX_BUNDLE_BYTES:
         return ["bundle exceeds compressed-byte limit"]
+    with path.open("rb") as raw:
+        if preflight_error := _preflight_zip_entries(
+            raw, bundle_size, MAX_BUNDLE_MEMBERS + 1, "bundle exceeds member limit"
+        ):
+            return [preflight_error]
     with zipfile.ZipFile(path) as archive:
         infos = archive.infolist()
         names = [info.filename for info in infos if not info.is_dir()]
@@ -1912,9 +2109,23 @@ def _validate_bundle(
         if errors:
             return errors
 
-        manifest_bytes = archive.read("manifest.json")
-        if len(manifest_bytes) > MAX_JSON_BYTES:
-            return ["manifest.json exceeds JSON byte limit"]
+        spent = [0]
+
+        def read(name: str, limit: int | None = None, limit_error: str | None = None) -> bytes:
+            return read_member(
+                archive,
+                name,
+                spent,
+                container="bundle",
+                entry="bundle entry",
+                archive_size=bundle_size,
+                limit=limit,
+                limit_error=limit_error,
+            )
+
+        manifest_bytes = read(
+            "manifest.json", MAX_JSON_BYTES, "manifest.json exceeds JSON byte limit"
+        )
         try:
             manifest = load_json_bytes(manifest_bytes)
         except (
@@ -1952,7 +2163,7 @@ def _validate_bundle(
             if item["path"] not in names:
                 errors.append(f"missing bundle member {item['path']}")
                 continue
-            data = archive.read(item["path"])
+            data = read(item["path"])
             if len(data) != item["size"]:
                 errors.append(f"bundle member {member_id}: size mismatch")
                 continue
@@ -1960,7 +2171,7 @@ def _validate_bundle(
                 errors.append(f"bundle member {member_id}: digest mismatch")
                 continue
             member_errors = validate_member(
-                data, recipe_id, recipe_validator, manifest_validator, units
+                data, recipe_id, recipe_validator, manifest_validator, units, spent
             )
             errors.extend(
                 f"bundle member {member_id}: {message}" for message in member_errors
@@ -1978,26 +2189,17 @@ def validate_member(
     recipe_validator: Draft202012Validator,
     manifest_validator: Draft202012Validator,
     units: dict[str, dict[str, Any]],
+    spent: list[int] | None = None,
 ) -> list[str]:
-    """A member has to stand on its own, so it is validated exactly as a
-    standalone package would be, then checked against the identity the bundle
-    manifest claims for it."""
-    try:
-        errors = validate_package_bytes(
-            data, recipe_validator, manifest_validator, units
-        )
-    except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
-        return [f"invalid ZIP package: {exc}"]
-    if errors:
-        return errors
-    with zipfile.ZipFile(io.BytesIO(data)) as member:
-        document = load_json_bytes(member.read("recipe.json"))
-    actual_recipe_id = document.get("id")
-    if actual_recipe_id != declared_recipe_id:
-        return [
-            f"declares recipe {declared_recipe_id} but carries {actual_recipe_id}"
-        ]
-    return []
+    """Validate a bundle member as a standalone package and verify its recipe ID."""
+    return validate_package_bytes(
+        data,
+        recipe_validator,
+        manifest_validator,
+        units,
+        spent=spent,
+        expected_recipe_id=declared_recipe_id,
+    )
 
 
 
@@ -2047,7 +2249,7 @@ def prose_extension_name_valid(name: str) -> bool:
 
 def extension_name_errors(recipe_schema: dict[str, Any]) -> list[str]:
     pattern = recipe_schema["$defs"]["objectMemberName"]["pattern"]
-    compiled = re.compile(pattern)
+    compiled = re.compile(ecma_anchors(pattern))
     errors = []
     for name, expected, exercises in EXTENSION_NAME_CASES:
         prose = prose_extension_name_valid(name)

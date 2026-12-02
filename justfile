@@ -10,7 +10,7 @@ default:
 # checkout (see conformance/README.md).
 [doc('Run every check CI runs')]
 check corpus_root="": format-check
-    python3 -m py_compile conformance/validate.py conformance/test_security.py conformance/validate_recipe_corpus.py conformance/test_validate_recipe_corpus.py conformance/build_archive_fixtures.py conformance/runner.py conformance/roundtrip_audit.py conformance/semantics.py conformance/test_runner.py tools/check_snapshots.py tools/release.py tools/release_notes.py
+    python3 -m py_compile conformance/validate.py conformance/test_security.py conformance/validate_recipe_corpus.py conformance/test_validate_recipe_corpus.py conformance/build_archive_fixtures.py conformance/adversarial.py conformance/runner.py conformance/roundtrip_audit.py conformance/semantics.py conformance/test_runner.py tools/check_snapshots.py tools/release.py tools/release_notes.py
     python3 conformance/validate.py
     python3 conformance/test_security.py
     python3 conformance/test_validate_recipe_corpus.py

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import io
 import pathlib
@@ -52,11 +53,18 @@ def decode(answer: dict[str, Any]) -> bytes | None:
     raise Malformed(f"unknown artifact encoding {encoding!r}")
 
 
+@functools.lru_cache(maxsize=1)
+def _validators() -> tuple[Any, Any, Any]:
+    return (
+        validate.validator("recipe.schema.json"),
+        validate.validator("manifest.schema.json"),
+        validate.validator("bundle-manifest.schema.json"),
+    )
+
+
 def problems(data: bytes, capability: str) -> list[str]:
     """What this repository's own validator says about the emitted artifact."""
-    recipe_validator = validate.validator("recipe.schema.json")
-    manifest_validator = validate.validator("manifest.schema.json")
-    bundle_validator = validate.validator("bundle-manifest.schema.json")
+    recipe_validator, manifest_validator, bundle_validator = _validators()
     units = _units()
 
     if capability == "package-writer":
@@ -87,6 +95,7 @@ def _bundle(data: bytes, recipe_validator, manifest_validator, bundle_validator,
         return validate.validate_bundle(path, recipe_validator, manifest_validator, bundle_validator, units)
 
 
+@functools.lru_cache(maxsize=1)
 def _units() -> dict[str, dict[str, Any]]:
     registry = validate.load_json(validate.ROOT / "registry" / "units.json")
     return {unit["id"]: unit for unit in registry["units"]}

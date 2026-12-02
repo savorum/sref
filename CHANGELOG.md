@@ -4,6 +4,24 @@ Notable changes to the SREF specification, schemas, unit registry, and
 conformance corpus. Versions follow [versioning](docs/versioning.md): the format
 and the unit registry are versioned separately, and each release lists both.
 
+## Unreleased
+
+### Added
+
+- Add `--adversarial` to the conformance runner for generated hostile archive,
+  JSON, bomb, and fuzzed inputs.
+- Add `--archives` to the round-trip audit to chain package and bundle writers
+  across implementations.
+
+### Fixed
+
+- Fix the conformance validator raising on corrupt compressed streams or
+  negative archive offsets.
+- Fix the conformance validator counting declared entry sizes in place of
+  streamed bytes, and share the expanded-byte budget across bundle members.
+- Fix the conformance validator accepting a trailing newline where a schema
+  pattern ends in `$`.
+
 ## 0.5.0
 
 Released 2026-11-13. Format 0.5.0, unit registry 0.3.0.

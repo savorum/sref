@@ -21,6 +21,7 @@ import zipfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import build_archive_fixtures as fixtures
+import roundtrip_audit
 import semantics
 from runner import Adapter, AdapterError, declaration, run
 
@@ -287,6 +288,23 @@ class Outcomes(unittest.TestCase):
         adapter.describe()
         results = run(adapter, MANIFEST)
         self.assertEqual(results[0].outcome, "adapter-error")
+
+
+class RoundTripAudit(unittest.TestCase):
+    def test_unsupported_hops_preserve_the_adapter_detail(self):
+        answer = {"outcome": "unsupported", "detail": "rewrite unavailable"}
+        adapter = answering(answer, ["round-trip", "package-writer"])
+        recipe_case = {**WRITER_MANIFEST["cases"][0], "capabilities": ["round-trip"]}
+        package_case = {
+            "id": "package-round-trip",
+            "capabilities": ["package-writer"],
+            "fixture": "tests/packages/valid-with-asset.sref",
+            "expected": "valid",
+        }
+        audit = roundtrip_audit.audit([adapter], {"cases": [recipe_case]})[0]
+        archives = roundtrip_audit.archive_audit([adapter], {"cases": [package_case]})[0]
+        for result in (audit, archives):
+            self.assertEqual(result.hops, [roundtrip_audit.Hop("scripted", "unsupported", "rewrite unavailable")])
 
 
 class Declarations(unittest.TestCase):

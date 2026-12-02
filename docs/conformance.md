@@ -187,6 +187,12 @@ Every adapter must claim `round-trip`. The command prints how many fixtures
 survived and, for each failure, the implementation and the difference.
 `--json results.json` writes the full result.
 
+`--archives` chains package and bundle writers instead. Each valid package and
+bundle fixture is rewritten by every implementation in turn with its
+`package-writer` or `bundle-writer`, and each written archive is validated and
+compared with the original fixture, assets and bundle members included. Every
+adapter must claim both writer capabilities.
+
 ## Reference implementations
 
 [SREF Reader](https://github.com/savorum/sref-reader) (`sref-reader`) claims the

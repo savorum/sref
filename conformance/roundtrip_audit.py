@@ -11,6 +11,11 @@ explicit uncertainty, recipe-local identity, and asset references.
     python3 conformance/roundtrip_audit.py \
         --adapter ../sref-reader/tools/adapter.py \
         --adapter ../savorum/bin/srefadapter
+
+`--archives` chains `.sref` packages and `.srefbundle` bundles instead: each
+implementation's `package-writer` or `bundle-writer` rewrites the archive the
+previous one wrote. Every hop's artifact is validated and compared with the
+original fixture, assets and bundle members included.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import artifact as artifact_module  # noqa: E402
 import semantics  # noqa: E402
 from runner import Adapter, AdapterError, ROOT, _named  # noqa: E402
 
@@ -84,6 +90,9 @@ def _chain(adapters: list[Adapter], case: dict[str, Any], fixture: pathlib.Path,
             except AdapterError as exc:
                 hops.append(Hop(name, "adapter-error", str(exc)))
                 break
+            if answer.get("outcome") == "unsupported":
+                hops.append(Hop(name, "unsupported", answer.get("detail", "")))
+                break
             if answer.get("outcome") != "accepted":
                 hops.append(Hop(name, "rejected", _named(answer)))
                 break
@@ -100,6 +109,67 @@ def _chain(adapters: list[Adapter], case: dict[str, Any], fixture: pathlib.Path,
     finally:
         if temporary is not None and temporary.exists():
             temporary.unlink()
+    return Audit(case_id=case["id"], fixture=case["fixture"], hops=hops)
+
+
+ARCHIVE_WRITERS = {".sref": "package-writer", ".srefbundle": "bundle-writer"}
+
+
+def archive_fixtures(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """The valid package and bundle cases a writer is asked to reproduce."""
+    return [
+        case
+        for case in manifest["cases"]
+        if case["expected"] == "valid"
+        and set(case["capabilities"]) & set(ARCHIVE_WRITERS.values())
+    ]
+
+
+def archive_audit(adapters: list[Adapter], manifest: dict[str, Any]) -> list[Audit]:
+    results: list[Audit] = []
+    for case in archive_fixtures(manifest):
+        fixture = ROOT / case["fixture"]
+        capability = ARCHIVE_WRITERS[fixture.suffix]
+        results.append(_archive_chain(adapters, case, fixture, capability))
+    return results
+
+
+def _archive_chain(
+    adapters: list[Adapter], case: dict[str, Any], fixture: pathlib.Path, capability: str
+) -> Audit:
+    import tempfile
+
+    hops: list[Hop] = []
+    current = fixture
+    with tempfile.TemporaryDirectory(prefix="sref-archive-chain-") as directory:
+        for adapter in adapters:
+            name = adapter.declaration.get("implementation", "?")
+            try:
+                answer = adapter.check(capability, current)
+                data = artifact_module.decode(answer) if answer.get("outcome") == "accepted" else None
+            except (AdapterError, artifact_module.Malformed) as exc:
+                hops.append(Hop(name, "adapter-error", str(exc)))
+                break
+            if answer.get("outcome") == "unsupported":
+                hops.append(Hop(name, "unsupported", answer.get("detail", "")))
+                break
+            if answer.get("outcome") != "accepted":
+                hops.append(Hop(name, "rejected", _named(answer)))
+                break
+            if data is None:
+                hops.append(Hop(name, "unwitnessed", "the writer returned no artifact"))
+                break
+            problems = artifact_module.problems(data, capability)
+            if problems:
+                hops.append(Hop(name, "wrote-invalid", "; ".join(problems[:2])))
+                break
+            changed = artifact_module.divergence(data, capability, fixture)
+            if changed:
+                hops.append(Hop(name, "lossy", changed))
+                break
+            hops.append(Hop(name, "pass"))
+            current = pathlib.Path(directory) / f"{len(hops)}{fixture.suffix}"
+            current.write_bytes(data)
     return Audit(case_id=case["id"], fixture=case["fixture"], hops=hops)
 
 
@@ -122,6 +192,8 @@ def main() -> int:
                         help="an adapter command; repeat to chain implementations in order")
     parser.add_argument("--json", type=pathlib.Path)
     parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument("--archives", action="store_true",
+                        help="chain package and bundle writers instead of recipe documents")
     arguments = parser.parse_args()
 
     adapters = []
@@ -132,17 +204,19 @@ def main() -> int:
         except AdapterError as exc:
             print(f"adapter {command!r} failed to declare itself: {exc}", file=sys.stderr)
             return 2
-        if "round-trip" not in adapter.capabilities:
+        required = set(ARCHIVE_WRITERS.values()) if arguments.archives else {"round-trip"}
+        missing = required - adapter.capabilities
+        if missing:
             print(
-                f"{adapter.declaration.get('implementation')!r} does not claim round-trip;"
-                " it cannot take part in a chain",
+                f"{adapter.declaration.get('implementation')!r} does not claim"
+                f" {', '.join(sorted(missing))}; it cannot take part in a chain",
                 file=sys.stderr,
             )
             return 2
         adapters.append(adapter)
 
     manifest = json.loads((ROOT / "conformance" / "manifest.json").read_text(encoding="utf-8"))
-    results = audit(adapters, manifest)
+    results = archive_audit(adapters, manifest) if arguments.archives else audit(adapters, manifest)
 
     chain = " → ".join(adapter.declaration.get("implementation", "?") for adapter in adapters)
     passed = sum(1 for result in results if result.passed)
