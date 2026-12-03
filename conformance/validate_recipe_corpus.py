@@ -2,9 +2,8 @@
 """Validate and loss-audit the pinned SREF slice in recipe-corpus.
 
 The corpus remains a separate repository.  This program consumes only the
-derived SREF JSON documents and generated fidelity report named by
-``recipe-corpus.json``; it never reads source recipes, observations, scans, or
-application exports.
+derived SREF JSON documents and generated fidelity report named by the
+consumer manifest.
 """
 
 from __future__ import annotations
@@ -29,8 +28,7 @@ from validate import (
 )
 
 
-CONFIG_PATH = ROOT / "conformance" / "recipe-corpus.json"
-GIT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+GIT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")
 # SREF target verdicts, in the corpus's order. `mapping_unverified` records a
 # limitation of the corpus audit rather than of the format, so it must never be
 # read as a gap in SREF.
@@ -68,15 +66,15 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=os.environ.get("SREF_RECIPE_CORPUS_ROOT", ROOT.parent / "recipe-corpus"),
         help=(
-            "checkout of the recipe-corpus commit pinned by conformance/recipe-corpus.json "
+            "checkout of the commit pinned by the consumer manifest "
             "(default: $SREF_RECIPE_CORPUS_ROOT or ../recipe-corpus)"
         ),
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=CONFIG_PATH,
-        help="consumer manifest to use (default: conformance/recipe-corpus.json)",
+        required=True,
+        help="consumer manifest with the pinned corpus and expected audit results",
     )
     return parser.parse_args()
 

@@ -13,6 +13,11 @@ and the unit registry are versioned separately, and each release lists both.
 - Add `--archives` to the round-trip audit to chain package and bundle writers
   across implementations.
 
+### Changed
+
+- Require an external consumer manifest (`--config`) for the corpus loss audit
+  and remove the repository-local manifest from `conformance/`.
+
 ### Fixed
 
 - Fix the conformance validator raising on corrupt compressed streams or

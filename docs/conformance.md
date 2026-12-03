@@ -263,13 +263,13 @@ cyclic unit conversions, and untrusted asset media types. `just check` runs it.
 
 ## External corpus loss audit
 
-[`conformance/recipe-corpus.json`](../conformance/recipe-corpus.json) pins a
-commit of the private recipe-corpus repository and the SREF loss audit generated
-from it. This optional maintainer check is separate from public conformance and
-is excluded from default checks and public CI. It reads only the corpus's
-generated coverage report and derived SREF documents. Maintainers run it against
-a local checkout of the pinned commit with
-`just corpus-check /path/to/recipe-corpus`.
+The consumer manifest pins the corpus revision and expected loss audit. The
+validator reads the generated coverage report and derived SREF documents. Run it
+with a manifest and a checkout at its pinned revision:
+
+```sh
+just corpus-check /path/to/manifest.json /path/to/corpus
+```
 
 Every representation in the corpus must have exactly one disposition:
 `evaluated`, with a derived target, or `reference_only`, with a metadata

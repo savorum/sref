@@ -16,8 +16,26 @@ from validate_recipe_corpus import CLASSIFICATIONS, canonical_concept_digest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "conformance" / "validate_recipe_corpus.py"
-CONFIG = ROOT / "conformance" / "recipe-corpus.json"
 SAMPLE = ROOT / "tests" / "valid" / "minimal.recipe.json"
+TARGET = {"kind": "sref", "version": "1" * 40}
+CASE_IDS = ("test-soup", "test-salad", "test-bread")
+
+
+def test_config() -> dict:
+    return {
+        "schema_version": 3,
+        "corpus": {"commit": "0" * 40, "targets_directory": f"evaluations/{TARGET['version']}/targets"},
+        "loss_audit": {
+            "report": "reports/coverage.json",
+            "target": TARGET,
+            "expected_classifications": dict.fromkeys(CLASSIFICATIONS, 1) | {"accidentally_lost": 2},
+            "expected_feature_count": len(CLASSIFICATIONS),
+        },
+        "cases": [
+            {"id": case_id, "fixture": f"{case_id}.recipe.json", "rights": "redistributable"}
+            for case_id in CASE_IDS
+        ],
+    }
 
 
 class RecipeCorpusConsumerTests(unittest.TestCase):
@@ -29,8 +47,7 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
     ) -> tuple[Path, Path]:
         workspace = Path(tempfile.mkdtemp(prefix="sref-recipe-corpus-"))
         self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
-        config = json.loads(CONFIG.read_text(encoding="utf-8"))
-        config["corpus"]["commit"] = "0" * 40
+        config = test_config()
         config_path = workspace / "recipe-corpus.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
         targets = workspace / config["corpus"]["targets_directory"]
@@ -106,7 +123,7 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
                     "case_id": item["case_id"],
                     "concept_id": item["concept_id"],
                     "target": dict(audit["target"]),
-                    "issue": "savorum/recipe-corpus#21",
+                    "issue": "test-defect",
                 }
                 for item in concepts
                 if item["classification"] == classification
@@ -264,10 +281,10 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
         )
 
     def test_rejects_missing_selected_target(self) -> None:
-        corpus, config = self.make_corpus(missing="rc-000051")
+        corpus, config = self.make_corpus(missing="test-bread")
         result = self.run_consumer(corpus, config)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("rc-000051: missing target", result.stderr)
+        self.assertIn("test-bread: missing target", result.stderr)
 
     def test_rejects_missing_asset_referenced_by_a_derived_target(self) -> None:
         corpus, config = self.make_corpus()
@@ -328,7 +345,7 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
         self.assertIn("checkout is not at the pinned commit", result.stderr)
 
     def test_rejects_incomplete_declared_loss_audit(self) -> None:
-        case_ids = [case["id"] for case in json.loads(CONFIG.read_text())["cases"]]
+        case_ids = list(CASE_IDS)
         corpus, config = self.make_corpus(evaluated_cases=case_ids[:-1])
         result = self.run_consumer(corpus, config)
         self.assertEqual(result.returncode, 1)
@@ -495,7 +512,7 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
         report = json.loads(report_path.read_text())
         report["fidelity"]["stale_evaluations"] = [
             {
-                "case_id": "rc-999999",
+                "case_id": "test-obsolete",
                 "target_kind": "sref",
                 "evaluated_version": "1" * 40,
                 "current_version": configuration["loss_audit"]["target"]["version"],
@@ -505,21 +522,19 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
         result = self.run_consumer(corpus, config)
         self.assertEqual(result.returncode, 1)
         self.assertIn(
-            "presents superseded SREF evaluations as current for: rc-999999",
+            "presents superseded SREF evaluations as current for: test-obsolete",
             result.stderr,
         )
 
     def test_rejects_undeclared_accidental_loss(self) -> None:
-        configuration = json.loads(CONFIG.read_text())
-        target = configuration["loss_audit"]["target"]
         corpus, config = self.make_corpus(
             accidentally_lost=[
                 {
-                    "case_id": "rc-000043",
-                    "target": target,
+                    "case_id": "test-soup",
+                    "target": TARGET,
                     "concept_id": "lost-timer",
                     "feature": "multiple-timers",
-                    "issue": "savorum/sref#999",
+                    "issue": "other-test-defect",
                 }
             ]
         )
@@ -532,11 +547,11 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
         configuration = json.loads(config.read_text())
         report_path = corpus / configuration["loss_audit"]["report"]
         report = json.loads(report_path.read_text())
-        report["fidelity"]["accidentally_lost"][0]["issue"] = "savorum/sref#999"
+        report["fidelity"]["accidentally_lost"][0]["issue"] = "other-test-defect"
         report_path.write_text(json.dumps(report), encoding="utf-8")
         result = self.run_consumer(corpus, config)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("tracked by unreviewed issues: savorum/sref#999", result.stderr)
+        self.assertIn("tracked by unreviewed issues: other-test-defect", result.stderr)
 
     def test_rejects_accidental_loss_without_a_linked_defect(self) -> None:
         corpus, config = self.make_corpus()
@@ -554,12 +569,12 @@ class RecipeCorpusConsumerTests(unittest.TestCase):
         configuration = json.loads(config.read_text())
         report_path = corpus / configuration["loss_audit"]["report"]
         report = json.loads(report_path.read_text())
-        report["fidelity"]["misrepresented"][0]["issue"] = "savorum/sref#999"
+        report["fidelity"]["misrepresented"][0]["issue"] = "other-test-defect"
         report_path.write_text(json.dumps(report), encoding="utf-8")
         result = self.run_consumer(corpus, config)
         self.assertEqual(result.returncode, 1)
         self.assertIn(
-            "SREF misrepresentations tracked by unreviewed issues: savorum/sref#999",
+            "SREF misrepresentations tracked by unreviewed issues: other-test-defect",
             result.stderr,
         )
 

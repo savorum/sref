@@ -75,8 +75,7 @@ satisfied.
 Corpus evidence comes from the
 [external corpus loss audit](conformance.md#external-corpus-loss-audit). Cite
 occurrence counts, the source families they come from, and example case IDs,
-using verdicts from the corpus commit pinned in
-`conformance/recipe-corpus.json`.
+using verdicts from the corpus commit pinned by the consumer manifest.
 
 - Spread across source families matters more than a raw count. State how
   concentrated a count is. Independent publishers within one acquisition family

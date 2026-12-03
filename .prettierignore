@@ -7,4 +7,3 @@ snapshots/*/
 dist/
 .recipe-corpus/
 recipe-corpus/
-local-private/

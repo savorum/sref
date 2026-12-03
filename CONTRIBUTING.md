@@ -40,15 +40,9 @@ verifies deterministic package fixtures. `just format` formats Markdown with
 Prettier at an 80-column prose width. These checks use only this repository's
 contents and installed development dependencies.
 
-Maintainers with access to the private recipe corpus can additionally run
-`just corpus-check /path/to/pinned/recipe-corpus`. The checkout must match the
-commit in [`conformance/recipe-corpus.json`](conformance/recipe-corpus.json).
-The optional check reads `SREF_RECIPE_CORPUS_ROOT` or `../recipe-corpus` when no
-path is supplied, and fails on a missing checkout or a different commit.
-`just check /path/to/pinned/recipe-corpus` includes this optional check in a
-full run. Public CI runs `just check` without it. Keep private checkouts and
-generated application exports outside this repository or in ignored
-`local-private/` storage.
+Run the optional
+[external corpus loss audit](docs/conformance.md#external-corpus-loss-audit)
+with an external consumer manifest and a checkout at its pinned revision.
 
 ## Choose the smallest correct change
 

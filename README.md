@@ -42,11 +42,10 @@ release or a Python package version. [Versioning](docs/versioning.md) owns
 compatibility rules, release artifacts, and snapshot retrieval.
 
 A conformance result names an implementation and the exact specification
-revision used. The [corpus declaration](conformance/recipe-corpus.json)
-separately pins optional private regression evidence and its evaluated target
-revision. Public conformance tests use this repository's own fixtures and do not
-require the private corpus. Moving a pin changes the evidence and requires
-review.
+revision used. The
+[external corpus loss audit](docs/conformance.md#external-corpus-loss-audit)
+uses a separate consumer manifest. Public conformance tests use this
+repository's own fixtures.
 
 ## Reference implementations
 
