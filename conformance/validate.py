@@ -42,7 +42,7 @@ MAX_JSON_NUMBER_CHARACTERS = 1024
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 # Reference-reader policy, not a bundle-format validity constraint.
 MAX_BUNDLE_MEMBERS = 10_000
-SUPPORTED_RECIPE_VERSION = (0, 5, 0)
+SUPPORTED_RECIPE_VERSION = (0, 6, 0)
 SUPPORTED_REGISTRY_VERSION = (0, 3, 0)
 
 # This recognizes regular and private-use BCP 47 forms. Grandfathered tags are

@@ -4,7 +4,9 @@ Notable changes to the SREF specification, schemas, unit registry, and
 conformance corpus. Versions follow [versioning](docs/versioning.md): the format
 and the unit registry are versioned separately, and each release lists both.
 
-## Unreleased
+## 0.6.0
+
+Released 2026-12-03. Format 0.6.0, unit registry 0.3.0.
 
 ### Added
 
@@ -15,6 +17,8 @@ and the unit registry are versioned separately, and each release lists both.
 
 ### Changed
 
+- Identify the recipe, conformance-manifest, and ingredient-line corpus schemas
+  as 0.6.0. Document structure and meaning are unchanged from 0.5.0.
 - Require an external consumer manifest (`--config`) for the corpus loss audit
   and remove the repository-local manifest from `conformance/`.
 
